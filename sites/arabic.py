@@ -23,7 +23,7 @@ from core.config import API_SECRET
 from core.registry import register_site
 from core.backend import send_data_to_backend, check_existing_chapters
 from core.utils import (
-    http_get, parse_html, get_headers, get_base_url, fix_image_url,
+    http_get, smart_get, parse_html, get_headers, get_base_url, fix_image_url,
     parse_relative_date, clean_text,
     madara_fetch_metadata, madara_worker,
     get_current_chapter_spec, parse_chapter_spec_tokens,
@@ -53,7 +53,7 @@ def _extract_from_nuxt(soup):
 def fetch_metadata_rewayat(url):
     """جلب بيانات رواية من نادي الروايات"""
     try:
-        response = http_get(url, timeout=15)
+        response = smart_get(url, sl='ar', timeout=25)
         if response is None or response.status_code != 200:
             return None
         soup = parse_html(response)
@@ -105,7 +105,7 @@ def scrape_chapter_rewayat(novel_url, chapter_num):
     """سحب فصل محدد بالرقم من نادي الروايات (الموقع يستخدم ترقيم مباشر)"""
     url = f"{novel_url.rstrip('/')}/{chapter_num}"
     try:
-        response = http_get(url, timeout=12)
+        response = smart_get(url, sl='ar', timeout=20)
         if response is None or response.status_code != 200:
             return None, None
         soup = parse_html(response)

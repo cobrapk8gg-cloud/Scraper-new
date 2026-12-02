@@ -18,7 +18,7 @@ from urllib.parse import urljoin
 
 from core.registry import register_site
 from core.utils import (
-    http_get, parse_html, get_headers, get_base_url, fix_image_url,
+    http_get, smart_get, parse_html, get_headers, get_base_url, fix_image_url,
     extract_chapter_number, clean_text,
     UA_MOBILE,
     generic_worker,
@@ -112,7 +112,7 @@ def fetch_metadata_agitoon(url):
         novel_id = m.group(1)
 
         novel_url = f"{base}/novel/list/{novel_id}"
-        r = http_get(novel_url, ua=UA_MOBILE, lang=KR_HEADERS_LANG, timeout=20)
+        r = smart_get(novel_url, sl='ko', ua=UA_MOBILE, lang=KR_HEADERS_LANG, timeout=25)
         if r is None or r.status_code != 200:
             return None
         soup = parse_html(r)
@@ -221,7 +221,7 @@ def fetch_chapter_list_agitoon(url):
 
 def scrape_chapter_agitoon(url):
     try:
-        r = http_get(url, ua=UA_MOBILE, lang=KR_HEADERS_LANG, timeout=20)
+        r = smart_get(url, sl='ko', ua=UA_MOBILE, lang=KR_HEADERS_LANG, timeout=25)
         if r is None or r.status_code != 200:
             return None
         soup = parse_html(r)

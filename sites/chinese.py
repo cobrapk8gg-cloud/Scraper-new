@@ -28,7 +28,7 @@ from core.utils import (
     http_get, smart_get, parse_html, get_headers, get_base_url, fix_image_url,
     parse_relative_date, extract_chapter_number, clean_text, get_meta,
     UA_FIREFOX, SmartResponse,
-    generic_worker,
+    generic_worker, _direct_post,
 )
 
 
@@ -205,7 +205,7 @@ def worker_quanben(url, admin_email, metadata):
 
 def fetch_metadata_52shuku(url):
     try:
-        response = http_get(url, timeout=15)
+        response = smart_get(url, sl='zh-CN', lang=ZH_HEADERS_LANG, timeout=20)
         if response is None or response.status_code != 200:
             return None
         soup = parse_html(response)
@@ -270,10 +270,11 @@ def fetch_chapter_list_52shuku(url):
     """
     قائمة "الفصول" = صفحات الكتاب المتتابعة:
     صفحة 2، 3، 4... إلى آخر صفحة (نتبع رابط الصفحة التالية)
+    ملاحظة: معرف الكتاب قد يكون رقماً أو حروفاً+أرقاماً (مثل h5dL)!
     """
     chapters = []
     try:
-        m = re.match(r'(https?://[^/]+/.+?)/(\d+)\.html', url)
+        m = re.match(r'(https?://[^/]+/.+?)/([0-9A-Za-z]+)\.html', url)
         if not m:
             return chapters
         base_path, book_id = m.group(1), m.group(2)
@@ -281,7 +282,7 @@ def fetch_chapter_list_52shuku(url):
         current_page = 2  # الصفحة الأولى هي صفحة الكتاب نفسها (مقدمة)
         while current_page and current_page < 5000:
             page_url = f"{base_path}/{book_id}_{current_page}.html"
-            res = http_get(page_url, timeout=15)
+            res = smart_get(page_url, sl='zh-CN', lang=ZH_HEADERS_LANG, timeout=20)
             if res is None or res.status_code != 200:
                 break
             soup = parse_html(res)
@@ -323,7 +324,7 @@ def fetch_chapter_list_52shuku(url):
 
 def scrape_chapter_52shuku(url):
     try:
-        response = http_get(url, timeout=15)
+        response = smart_get(url, sl='zh-CN', lang=ZH_HEADERS_LANG, timeout=20)
         if response is None or response.status_code != 200:
             return None
         soup = parse_html(response)
@@ -831,11 +832,46 @@ def worker_69shu(url, admin_email, metadata):
 # ==========================================
 # 📖 5. ixdzs8 (爱下电子书 - ixdzs8.com)
 # ==========================================
-# جديد ويعمل بالكامل! واجهة API للفصول + معالجة تحدي الأمان.
+# ⚠️ الموقع يحجب/يتحدى IP مراكز البيانات (Railway) عبر صفحة تحقق
+#    (正在進行安全驗證 + let token) — لذلك كل الطلبات تمر عبر smart_get
+#    (مباشر بصمة متصفح → بروكسي ترجمة جوجل → FlareSolverr → ScraperAPI)
+#    مع دالة تحقق ترفض صفحة التحدي، بالإضافة لمحاولة ?challenge=token يدوياً.
+
+
+def _ixdzs8_page_ok(html):
+    """هل هذه صفحة حقيقية وليست صفحة التحقق الأمني أو صفحة حجب؟"""
+    if not html or len(html) < 1200:
+        return False
+    head = html[:5000]
+    if '正在進行安全驗證' in head or '正在进行安全验证' in head:
+        return False
+    if 'let token' in head and 'n-text' not in html:
+        return False
+    return ('n-text' in html) or ('<h1' in html.lower())
+
+
+def _ixdzs8_challenge_retry(url, validate):
+    """محاولة أخيرة: جلب الصفحة مباشرة واستخراج token التحدي ثم إعادة الطلب به"""
+    try:
+        raw = http_get(url, ua=UA_FIREFOX, lang=ZH_HEADERS_LANG, timeout=15)
+        if raw is None:
+            return None
+        token_match = re.search(r'let token\s*=\s*"([^"]+)"', raw.text)
+        if token_match:
+            challenge_url = url + ('&' if '?' in url else '?') + 'challenge=' + token_match.group(1)
+            return smart_get(challenge_url, sl='zh-CN', lang=ZH_HEADERS_LANG,
+                             timeout=25, validate=validate)
+    except Exception:
+        pass
+    return None
+
 
 def fetch_metadata_ixdzs8(url):
     try:
-        response = http_get(url, ua=UA_FIREFOX, lang=ZH_HEADERS_LANG, timeout=15)
+        response = smart_get(url, sl='zh-CN', lang=ZH_HEADERS_LANG, timeout=25,
+                             validate=_ixdzs8_page_ok)
+        if response is None:
+            response = _ixdzs8_challenge_retry(url, _ixdzs8_page_ok)
         if response is None or response.status_code != 200:
             return None
         soup = parse_html(response)
@@ -878,8 +914,75 @@ def fetch_metadata_ixdzs8(url):
         return None
 
 
+def _parse_ixdzs8_clist(body, book_id):
+    """تحليل رد واجهة /novel/clist/ إلى قائمة فصول"""
+    try:
+        data = json.loads(body)
+    except Exception:
+        return []
+    if not isinstance(data, dict) or data.get('rs') != 200 or not isinstance(data.get('data'), list):
+        return []
+    chapters = []
+    for ch in data['data']:
+        try:
+            order = int(ch.get('ordernum', 0))
+        except (ValueError, TypeError):
+            continue
+        # فقط الفصول العادية (ctype=0)
+        if str(ch.get('ctype', '0')) != '0':
+            continue
+        title = ch.get('title', f"第{order}章")
+        chapters.append({
+            'number': order,
+            'url': f"https://ixdzs8.com/read/{book_id}/p{order}.html",
+            'title': title,
+        })
+    chapters.sort(key=lambda x: x['number'])
+    return chapters
+
+
+def _ixdzs8_clist_ok(body):
+    """تحقق أن رد clist يحتوي فعلاً على فصول (GET بدون POST يعيد data فارغة)"""
+    try:
+        data = json.loads(body)
+        return isinstance(data, dict) and data.get('rs') == 200 \
+            and isinstance(data.get('data'), list) and len(data['data']) > 0
+    except Exception:
+        return False
+
+
+def _ixdzs8_chapters_from_read_page(book_id):
+    """خطة أخيرة: الفصول المدرجة داخل صفحة القراءة نفسها (الأحدث عادة + قفزات)
+    — قائمة جزئية صادقة وليست كاملة."""
+    try:
+        r = smart_get(f'https://ixdzs8.com/read/{book_id}/', sl='zh-CN',
+                      lang=ZH_HEADERS_LANG, timeout=25, validate=_ixdzs8_page_ok)
+        if r is None:
+            return []
+        pairs = re.findall(r'<a[^>]+href="(/read/' + book_id + r'/p(\d+)\.html)"[^>]*>([^<]+)</a>', r.text)
+        seen = set()
+        chapters = []
+        for _href, num, txt in pairs:
+            n = int(num)
+            if n in seen or n < 1:
+                continue
+            t = txt.strip()
+            if not t or t == '立即阅读':
+                continue
+            seen.add(n)
+            chapters.append({'number': n,
+                             'url': f"https://ixdzs8.com/read/{book_id}/p{n}.html",
+                             'title': t})
+        chapters.sort(key=lambda x: x['number'])
+        if chapters:
+            print(f"⚠️ ixdzs8: قائمة جزئية من صفحة القراءة ({len(chapters)} فصل) — واجهة clist محجوبة")
+        return chapters
+    except Exception:
+        return []
+
+
 def fetch_chapter_list_ixdzs8(url):
-    """قائمة الفصول عبر POST /novel/clist/ (JSON)"""
+    """قائمة الفصول عبر POST /novel/clist/ (JSON) مع مسارات بديلة عند الحجب"""
     chapters = []
     try:
         book_match = re.search(r'/(?:read|baidu)/(\d+)', url)
@@ -888,64 +991,72 @@ def fetch_chapter_list_ixdzs8(url):
             return []
         book_id = book_match.group(1)
 
-        resp = requests.post(
-            'https://ixdzs8.com/novel/clist/',
-            data=f'bid={book_id}',
-            headers={
-                'Content-Type': 'application/x-www-form-urlencoded',
-                'User-Agent': UA_FIREFOX,
-            },
-            timeout=20,
-        )
-        if resp.status_code != 200:
-            print(f"ixdzs8 clist failed: HTTP {resp.status_code}")
-            return []
+        # 1) POST مباشر بصمة متصفح حقيقية (curl_cffi) — الأسرع والأغلب نجاحه
+        try:
+            resp = _direct_post(
+                'https://ixdzs8.com/novel/clist/',
+                data=f'bid={book_id}',
+                headers={
+                    'Content-Type': 'application/x-www-form-urlencoded',
+                    'User-Agent': UA_FIREFOX,
+                },
+                timeout=20,
+            )
+            if resp is not None and getattr(resp, 'status_code', 0) == 200:
+                chapters = _parse_ixdzs8_clist(resp.text, book_id)
+                if chapters:
+                    print(f"✅ ixdzs8 chapters found: {len(chapters)} (direct POST)")
+                    return chapters
+        except Exception as e:
+            print(f"ixdzs8 direct clist failed: {str(e)[:70]}")
 
-        data = resp.json()
-        if data.get('rs') != 200 or not isinstance(data.get('data'), list):
-            print("ixdzs8: invalid clist response")
-            return []
+        # 2) عبر FlareSolverr/ScraperAPI إن كانا مضبوطين (post_data يدعم POST حقيقي)
+        try:
+            r = smart_get('https://ixdzs8.com/novel/clist/', post_data={'bid': book_id},
+                          validate=_ixdzs8_clist_ok, use_route_cache=False, timeout=25)
+            if r is not None:
+                chapters = _parse_ixdzs8_clist(r.text, book_id)
+                if chapters:
+                    print(f"✅ ixdzs8 chapters found: {len(chapters)} (smart POST)")
+                    return chapters
+        except Exception as e:
+            print(f"ixdzs8 smart clist failed: {str(e)[:70]}")
 
-        for ch in data['data']:
-            try:
-                order = int(ch.get('ordernum', 0))
-            except (ValueError, TypeError):
-                continue
-            # فقط الفصول العادية (ctype=0)
-            if str(ch.get('ctype', '0')) != '0':
-                continue
-            title = ch.get('title', f"第{order}章")
-            chapters.append({
-                'number': order,
-                'url': f"https://ixdzs8.com/read/{book_id}/p{order}.html",
-                'title': title,
-            })
-
-        chapters.sort(key=lambda x: x['number'])
-        print(f"✅ ixdzs8 chapters found: {len(chapters)}")
-        return chapters
+        # 3) قائمة جزئية من صفحة القراءة (صادقة: ليست كاملة)
+        return _ixdzs8_chapters_from_read_page(book_id)
     except Exception as e:
         print(f"Error ixdzs8 chapter list: {e}")
         return chapters
 
 
 def scrape_chapter_ixdzs8(url):
-    """سحب فصل مع معالجة تحدي الأمان (?challenge=token)"""
+    """سحب فصل عبر التوجيه الذكي + معالجة تحدي الأمان (?challenge=token)"""
     try:
-        res = http_get(url, ua=UA_FIREFOX, lang=ZH_HEADERS_LANG, timeout=20)
+        def _content_ok(html):
+            if not html or len(html) < 1200:
+                return False
+            head = html[:5000]
+            if '正在進行安全驗證' in head or '正在进行安全验证' in head:
+                return False
+            return 'article' in html or 'section' in html
+
+        res = smart_get(url, sl='zh-CN', lang=ZH_HEADERS_LANG, timeout=25,
+                        validate=_content_ok)
+        if res is None:
+            res = _ixdzs8_challenge_retry(url, _content_ok)
         if res is None or res.status_code != 200:
             return None
         html = res.text
 
-        # فحص صفحة التحدي
-        if '正在進行安全驗證' in html or 'challenge' in html[:3000]:
+        # فحص صفحة التحدي المتبقي (إن عادت من مسار ما)
+        if '正在進行安全驗證' in html[:5000] or 'let token' in html[:5000]:
             token_match = re.search(r'let token\s*=\s*"([^"]+)"', html)
             if token_match:
                 challenge_url = url + '?challenge=' + token_match.group(1)
-                res = http_get(challenge_url, ua=UA_FIREFOX, lang=ZH_HEADERS_LANG, timeout=20)
-                if res is None or res.status_code != 200:
-                    return None
-                html = res.text
+                res2 = smart_get(challenge_url, sl='zh-CN', lang=ZH_HEADERS_LANG,
+                                 timeout=25, validate=_content_ok)
+                if res2 is not None and res2.status_code == 200:
+                    html = res2.text
 
         soup = parse_html(html)
         content = soup.select_one('article section')
@@ -981,7 +1092,7 @@ def worker_ixdzs8(url, admin_email, metadata):
 
 def fetch_metadata_linovel(url):
     try:
-        response = http_get(url, lang=ZH_HEADERS_LANG, timeout=15)
+        response = smart_get(url, sl='zh-CN', lang=ZH_HEADERS_LANG, timeout=25)
         if response is None or response.status_code != 200:
             return None
         soup = parse_html(response)
@@ -1030,7 +1141,7 @@ def fetch_metadata_linovel(url):
 def fetch_chapter_list_linovel(url):
     chapters = []
     try:
-        response = http_get(url, lang=ZH_HEADERS_LANG, timeout=15)
+        response = smart_get(url, sl='zh-CN', lang=ZH_HEADERS_LANG, timeout=25)
         if response is None or response.status_code != 200:
             return chapters
         soup = parse_html(response)
@@ -1066,7 +1177,7 @@ def fetch_chapter_list_linovel(url):
 
 def scrape_chapter_linovel(url):
     try:
-        response = http_get(url, lang=ZH_HEADERS_LANG, timeout=15)
+        response = smart_get(url, sl='zh-CN', lang=ZH_HEADERS_LANG, timeout=25)
         if response is None or response.status_code != 200:
             return None
         soup = parse_html(response)
@@ -1100,7 +1211,7 @@ def worker_linovel(url, admin_email, metadata):
 
 def fetch_metadata_linovelib_tw(url):
     try:
-        response = http_get(url, ua=UA_FIREFOX, lang=ZH_HEADERS_LANG, timeout=15)
+        response = smart_get(url, sl='zh-CN', lang=ZH_HEADERS_LANG, timeout=25)
         if response is None or response.status_code != 200:
             return None
         soup = parse_html(response)
@@ -1157,10 +1268,10 @@ def fetch_chapter_list_linovelib_tw(url):
         book_id = book_match.group(1)
 
         catalog_url = f"{base_url}/novel/{book_id}/catalog"
-        response = http_get(catalog_url, ua=UA_FIREFOX, lang=ZH_HEADERS_LANG, timeout=15)
+        response = smart_get(catalog_url, sl='zh-CN', lang=ZH_HEADERS_LANG, timeout=25)
         if response is None or response.status_code != 200:
             # جرّب صفحة الكتاب نفسها
-            response = http_get(url, ua=UA_FIREFOX, lang=ZH_HEADERS_LANG, timeout=15)
+            response = smart_get(url, sl='zh-CN', lang=ZH_HEADERS_LANG, timeout=25)
             if response is None or response.status_code != 200:
                 return []
         soup = parse_html(response)
@@ -1200,7 +1311,7 @@ def scrape_chapter_linovelib_tw(url):
 
         while current_url and current_url not in visited:
             visited.add(current_url)
-            response = http_get(current_url, ua=UA_FIREFOX, lang=ZH_HEADERS_LANG, timeout=15)
+            response = smart_get(current_url, sl='zh-CN', lang=ZH_HEADERS_LANG, timeout=25)
             if response is None or response.status_code != 200:
                 break
             soup = parse_html(response)
@@ -1244,7 +1355,7 @@ def worker_linovelib_tw(url, admin_email, metadata):
 
 def fetch_metadata_novel543(url):
     try:
-        response = http_get(url, ua=UA_FIREFOX, lang=ZH_HEADERS_LANG, timeout=20)
+        response = smart_get(url, sl='zh-CN', lang=ZH_HEADERS_LANG, timeout=25)
         if response is None or response.status_code != 200:
             return None
         soup = parse_html(response)
@@ -1305,7 +1416,7 @@ def fetch_chapter_list_novel543(url):
     chapters = []
     try:
         base_url = get_base_url(url)
-        response = http_get(url, ua=UA_FIREFOX, lang=ZH_HEADERS_LANG, timeout=20)
+        response = smart_get(url, sl='zh-CN', lang=ZH_HEADERS_LANG, timeout=25)
         if response is None or response.status_code != 200:
             return []
         soup = parse_html(response)
@@ -1327,7 +1438,7 @@ def fetch_chapter_list_novel543(url):
                 return []
 
         # جلب صفحة الفهرس
-        r2 = http_get(catalog_link, ua=UA_FIREFOX, lang=ZH_HEADERS_LANG, timeout=20)
+        r2 = smart_get(catalog_link, sl='zh-CN', lang=ZH_HEADERS_LANG, timeout=25)
         if r2 is None or r2.status_code != 200:
             return []
         csoup = parse_html(r2.text)
@@ -1358,7 +1469,7 @@ def fetch_chapter_list_novel543(url):
 
 def scrape_chapter_novel543(url):
     try:
-        response = http_get(url, ua=UA_FIREFOX, lang=ZH_HEADERS_LANG, timeout=20)
+        response = smart_get(url, sl='zh-CN', lang=ZH_HEADERS_LANG, timeout=25)
         if response is None or response.status_code != 200:
             return None
         soup = parse_html(response)
@@ -1546,10 +1657,11 @@ def _twkan_validate(body):
                                    'ajax_novels', 'files/article'))
 
 
-def _twkan_get(url, timeout=30):
-    """طلب موحّد عبر التوجيه الذكي مع كاشف الخداع (عناوين تقليدية zh-TW)"""
+def _twkan_get(url, timeout=30, validate=None):
+    """طلب موحّد عبر التوجيه الذكي مع كاشف الخداع (عناوين تقليدية zh-TW)
+    validate: يمكن تمرير مدقق مخصص (مثل استجابات AJAX بلا ترويسة الموقع)"""
     return smart_get(url, sl='zh-TW', tl='en', lang='zh-TW,zh;q=0.9,en;q=0.5',
-                     timeout=timeout, validate=_twkan_validate, ua=UA_FIREFOX)
+                     timeout=timeout, validate=validate or _twkan_validate, ua=UA_FIREFOX)
 
 
 def _twkan_is_new_style(url):
@@ -1761,7 +1873,9 @@ def _twkan_chapters_old(url, bid):
     """فهرس twkan.com الكامل: /ajax_novels/chapterlist/{id}.html (روابط مطلقة)"""
     base = get_base_url(url)
     list_url = f"{base}/ajax_novels/chapterlist/{bid}.html"
-    response = _twkan_get(list_url, timeout=40)
+    # ⚠️ استجابة AJAX بلا ترويسة الموقع (台灣小說網) — نحتاج مدقق مخصص يقبلها
+    response = _twkan_get(list_url, timeout=40,
+                          validate=lambda b: bool(b) and '/txt/' in b)
     if response is None or response.status_code != 200:
         print(f"   ⚠️ twkan.com AJAX list failed ({list_url})")
         return []

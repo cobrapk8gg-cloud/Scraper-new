@@ -38,7 +38,9 @@ from core.utils import (
 
 def fetch_metadata_novelfire(url):
     try:
-        response = http_get(url, timeout=15)
+        # ⚠️ الموقع خلف Cloudflare ويحجب بصمة python — نستخدم التوجيه الذكي
+        response = smart_get(url, timeout=25,
+                             validate=lambda h: bool(h) and ('novel-title' in h or '<h1' in h))
         if response is None or response.status_code != 200:
             return None
         soup = parse_html(response)
@@ -114,7 +116,8 @@ def fetch_chapter_list_novelfire(url):
             page_url = f"{list_url}?page={current_page}"
             print(f"🔍 Fetching chapters from NovelFire Page: {current_page}")
 
-            res = http_get(page_url, timeout=15)
+            res = smart_get(page_url, timeout=25,
+                            validate=lambda h: bool(h) and 'chapter-list' in h)
             if res is None or res.status_code != 200:
                 break
 
@@ -177,7 +180,8 @@ def fetch_chapter_list_novelfire(url):
 
 def scrape_chapter_novelfire(url):
     try:
-        res = http_get(url, timeout=15)
+        res = smart_get(url, timeout=25,
+                        validate=lambda h: bool(h) and ('id="content"' in h or 'chapter-content' in h))
         if res is None or res.status_code != 200:
             return None
         soup = parse_html(res)
@@ -221,7 +225,7 @@ def _mtlnation_base(url):
 def fetch_metadata_mtlnation(url):
     try:
         base = _mtlnation_base(url)
-        response = http_get(url, timeout=20)
+        response = smart_get(url, timeout=25)
         if response is None or response.status_code != 200:
             return None
         soup = parse_html(response)
@@ -281,7 +285,7 @@ def fetch_chapter_list_mtlnation(url):
     chapters = []
     try:
         base = _mtlnation_base(url)
-        response = http_get(url, timeout=20)
+        response = smart_get(url, timeout=25)
         if response is None or response.status_code != 200:
             return []
         soup = parse_html(response)
@@ -314,7 +318,7 @@ def fetch_chapter_list_mtlnation(url):
 def scrape_chapter_mtlnation(url):
     """سحب محتوى صفحة قراءة MTLNation مع تنظيف أدوات الواجهة"""
     try:
-        res = http_get(url, timeout=20)
+        res = smart_get(url, timeout=25)
         if res is None or res.status_code != 200:
             return None
         soup = parse_html(res)
@@ -1298,7 +1302,7 @@ def worker_novelbin(url, admin_email, metadata):
 
 def fetch_metadata_lnmtl(url):
     try:
-        response = http_get(url, timeout=20)
+        response = smart_get(url, timeout=25)
         if response is None or response.status_code != 200:
             return None
         soup = parse_html(response)
@@ -1354,7 +1358,7 @@ def fetch_chapter_list_lnmtl(url):
     """قائمة الفصول عبر واجهة LNMTL JSON (لكل مجلد volumes)"""
     chapters = []
     try:
-        response = http_get(url, timeout=20)
+        response = smart_get(url, timeout=25)
         if response is None or response.status_code != 200:
             return []
         html = response.text
@@ -1377,7 +1381,7 @@ def fetch_chapter_list_lnmtl(url):
             page = 1
             while True:
                 api_url = f"https://lnmtl.com/chapter?volumeId={volume_id}&page={page}"
-                r = http_get(api_url, referer=url, timeout=20)
+                r = smart_get(api_url, referer=url, timeout=25)
                 if r is None or r.status_code != 200:
                     break
                 try:
@@ -1416,7 +1420,7 @@ def _lnmtl_html_fallback(url, html=None):
     chapters = []
     try:
         if html is None:
-            response = http_get(url, timeout=20)
+            response = smart_get(url, timeout=25)
             if response is None or response.status_code != 200:
                 return []
             html = response.text
@@ -1440,7 +1444,7 @@ def _lnmtl_html_fallback(url, html=None):
 def scrape_chapter_lnmtl(url):
     """سحب محتوى فصل LNMTL من عناصر sentence.translated"""
     try:
-        res = http_get(url, timeout=20)
+        res = smart_get(url, timeout=25)
         if res is None or res.status_code != 200:
             return None
         soup = parse_html(res)
